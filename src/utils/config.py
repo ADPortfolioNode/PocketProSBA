@@ -32,7 +32,7 @@ class Config:
     # File Upload Configuration
     UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', './uploads')
     MAX_CONTENT_LENGTH = int(os.getenv('MAX_CONTENT_LENGTH', '16777216'))  # 16MB
-    ALLOWED_EXTENSIONS = {'txt', 'pdf', 'docx', 'md', 'csv'}
+    ALLOWED_EXTENSIONS = {'txt', 'pdf', 'docx', 'md', 'csv', 'xlsx'}
     
     # Embedding Configuration
     EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'all-MiniLM-L6-v2')

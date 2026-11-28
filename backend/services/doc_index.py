@@ -24,6 +24,8 @@ import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 
+from backend.services.text_extract import text_from_bytes
+
 logger = logging.getLogger(__name__)
 
 CHUNK_CHARS = 900
@@ -65,6 +67,15 @@ def extract_text(path: str, filename: str):
         text = _docx_text(path)
     elif ext == "doc":
         raise ValueError("Old .doc files can't be read. Please save it as .docx or PDF and upload again.")
+    elif ext == "xlsx":
+        # Binary .xlsx via the stdlib reader, or CSV bytes still
+        # named .xlsx (a Drive Sheets export) via the clean-text gate.
+        with open(path, "rb") as f:
+            _, text = text_from_bytes(filename, f.read())
+        if not text or not text.strip():
+            raise ValueError(
+                "We couldn't read that spreadsheet. Please check it isn't damaged."
+            )
     elif ext in ("html", "htm"):
         raw = _read_plain(path)
         raw = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw)
@@ -72,8 +83,19 @@ def extract_text(path: str, filename: str):
     elif ext == "rtf":
         raw = _read_plain(path)
         text = re.sub(r"\\[a-z]+-?\d* ?|[{}]", " ", raw)
-    else:
+    elif ext in ("txt", "md", "markdown", "csv", "json", "log"):
         text = _read_plain(path)
+    else:
+        # Extensionless names (Google Docs exports) or unknown
+        # extensions: only clean printable text digests, so binary
+        # garbage is never indexed as mojibake.
+        with open(path, "rb") as f:
+            _, text = text_from_bytes(filename, f.read())
+        if not text or not text.strip():
+            raise ValueError(
+                "We saved the file but couldn't find readable text in it. "
+                "If it's a scanned PDF, try a text-based PDF, DOCX or TXT."
+            )
     text = re.sub(r"[ \t\r\f\v]+", " ", text or "")
     text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
     if len(re.sub(r"\[Page \d+\]", "", text).strip()) < 20:
