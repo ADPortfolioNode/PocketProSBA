@@ -19,6 +19,7 @@ from flask import Blueprint, request, jsonify
 from werkzeug.utils import secure_filename
 from backend.routes._errors import internal_error_message
 from backend.app.auth import auth_required
+from backend.services.text_extract import text_from_bytes
 
 logger = logging.getLogger(__name__)
 files_bp = Blueprint("files", __name__)
@@ -26,41 +27,38 @@ files_bp = Blueprint("files", __name__)
 UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "uploads")
 ALLOWED_EXTENSIONS = {
     "txt", "md", "markdown", "csv", "json", "log",
-    "pdf", "doc", "docx", "rtf", "html", "htm",
+    "pdf", "doc", "docx", "xlsx", "rtf", "html", "htm",
 }
 
 
 def _allowed(filename: str) -> bool:
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+    # Extensionless names are allowed: that is how Google Docs
+    # exports arrive, and the extraction below decides whether
+    # there is readable text (binary garbage is saved, never
+    # indexed). Anything with an extension must be a known type.
+    if "." not in filename:
+        return True
+    return filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
 def _read_text(filepath: str, filename: str) -> str:
     """Extract searchable text from an uploaded file.
 
-    Previously every file was read as UTF-8, so PDF and DOCX uploads were
-    ingested into RAG as binary garbage and the concierge could never answer
-    questions about them — the text was never actually in the index. Now:
-    PDF via pypdf, DOCX via python-docx (both already in requirements),
-    plain text/markdown as before. Legacy .doc binaries cannot be extracted
-    with the installed libraries and return "" (upload still succeeds, but
-    RAG ingest is skipped instead of storing garbage).
+    Document-digestion standard (PocketPro-wide): plain text,
+    markdown and CSV always work; extensionless clean text digests
+    (Google Docs exports); Sheets exported as CSV but still named
+    .xlsx digest; binary .xlsx and .docx digest through stdlib
+    readers (python-docx first when installed); PDF via pypdf.
+    Binary garbage and empty files return "" — the upload still
+    succeeds, but RAG ingest is skipped instead of storing
+    garbage. Legacy .doc binaries cannot be extracted with the
+    installed libraries and return "" the same way.
     """
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     try:
-        if ext == "pdf":
-            from pypdf import PdfReader
-            reader = PdfReader(filepath)
-            return "\n".join((page.extract_text() or "") for page in reader.pages)
-        if ext == "docx":
-            from docx import Document
-            doc = Document(filepath)
-            parts = [para.text for para in doc.paragraphs]
-            for table in doc.tables:
-                for row in table.rows:
-                    parts.append(" | ".join(cell.text for cell in row.cells))
-            return "\n".join(parts)
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        with open(filepath, "rb") as f:
+            data = f.read()
+        _, text = text_from_bytes(filename, data)
+        return text or ""
     except Exception as exc:
         logger.warning("Text extraction failed for %s: %s", filename, exc)
         return ""
