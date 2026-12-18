@@ -29,7 +29,7 @@ INIT_URL_DEV="${INIT_URL_DEV:-http://localhost:5000/api/startup_init}"
 INIT_URL_PROD="${INIT_URL_PROD:-http://localhost:5000/api/startup_init}"
 FRONT_URL_DEV="${FRONT_URL_DEV:-http://localhost:3000}"
 FRONT_URL_PROD="${FRONT_URL_PROD:-http://localhost:3000}"
-HEALTH_ATTEMPTS="${HEALTH_ATTEMPTS:-30}"
+HEALTH_ATTEMPTS="${HEALTH_ATTEMPTS:-90}"
 HEALTH_DELAY="${HEALTH_DELAY:-2}"
 
 usage() {
@@ -39,18 +39,21 @@ Starts ${APP_NAME} with Docker Compose by default.
 
   --mode prod|dev   Compose file. Default: prod
   --host HOST       Bind host. Default: 0.0.0.0
-  --port PORT       Bind port. Default: 5000
+  --port PORT       Backend port to try first. Default: 5000
+                    If it is busy, PocketProSBA uses the next free port.
+                    Nothing else is ever stopped to free a port.
   --local           Host process instead of Docker
   --docker          Force Docker Compose (default)
   --docker-arg ARG  Extra compose arg (repeatable)
   --build           Rebuild images on up
   --no-build        Up without --build
-  --prune           docker system prune -af before start (no volumes)
+  --prune           Ignored: PocketProSBA never prunes Docker globally,
+                    because that could remove other apps' containers
   --diag|--log      Tee compose/startup to logs/build-diag-<ts>.log
   --log-file FILE   Explicit log path
   --no-logfile      stdout/stderr only
-  --smoke           Wait /api/health then POST /api/chat (default)
-  --no-smoke        Skip health + chat smoke
+  --smoke           Check PocketProSBA itself is answering, then chat smoke (default)
+  --no-smoke        Skip chat smoke (identity check still runs)
   --test            After smoke, run property tests if present
   --open            Open frontend URL when healthy
   --no-open         Do not open browser
@@ -67,6 +70,8 @@ EOF
 MODE=prod
 HOST=0.0.0.0
 PORT=""
+CLI_PORT=""
+RESOLVED_LOCAL_PORT=""
 LOG_FILE=""
 NO_LOGFILE=false
 DOCKER=true
@@ -84,7 +89,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) shift; MODE="${1:-}" ;;
     --host) shift; HOST="${1:-}" ;;
-    --port) shift; PORT="${1:-}" ;;
+    --port) shift; PORT="${1:-}"; CLI_PORT="$PORT" ;;
     --log-file) shift; LOG_FILE="${1:-}" ;;
     --no-logfile) NO_LOGFILE=true ;;
     --docker) DOCKER=true ;;
@@ -116,8 +121,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$PORT" ]]; then
-  if [[ "$MODE" == "prod" ]]; then PORT=5000; else PORT=5000; fi
+  PORT=5000
 fi
+
+# A port the user typed must be a real port number; say so plainly instead
+# of failing later inside Docker or gunicorn with a cryptic message.
+valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+if ! valid_port "$PORT"; then
+  echo "[ERROR] --port \"$PORT\" is not a port number (1-65535). Example: ./start.sh --port 5000"
+  exit 1
+fi
+PORT=$((10#$PORT))
+[[ -n "$CLI_PORT" ]] && CLI_PORT="$PORT"
 
 if [[ "$MODE" == "prod" ]]; then
   HEALTH_URL="$HEALTH_URL_PROD"
@@ -130,6 +147,12 @@ else
   INIT_URL="$INIT_URL_DEV"
   FRONT_URL="$FRONT_URL_DEV"
 fi
+
+# Identity endpoint: /health answers with this app's own name
+# ("PocketPro SBA"). A bare 200 from /api/health is not enough — another
+# app could be answering on that port, and we must never call it ready,
+# or POST startup/chat smoke requests to it.
+IDENTITY_URL="${HEALTH_URL%/api/health}/health"
 
 mkdir -p logs uploads chromadb_data
 
@@ -153,12 +176,12 @@ wait_for_docker() {
   return 1
 }
 
+# PocketPro family rule: never stop, remove, or prune another app's
+# containers. A global Docker prune would do exactly that, so --prune is
+# accepted for compatibility and deliberately does nothing.
 docker_prune() {
-  wait_for_docker 15 2 || { echo "[ERROR] Skip prune; Docker unavailable."; return 1; }
-  echo "[INFO] Pruning unused Docker resources (volumes kept)..."
-  docker system prune -af || true
-  docker builder prune -af || true
-  docker_daemon_ready || wait_for_docker 60 3
+  echo "[INFO] --prune ignored: PocketProSBA never prunes Docker globally,"
+  echo "       because that could remove other apps' containers. Nothing was removed."
 }
 
 # Port-conflict rule: a port held by another app is never freed by killing
@@ -210,18 +233,27 @@ port_in_use() {
   if find_python; then
     "${PY_CMD[@]}" -c 'import errno, socket, sys
 port = int(sys.argv[1])
-for family, addr in ((socket.AF_INET, ("127.0.0.1", port)),
+# Bind exactly as the server / Docker port publish will: all interfaces
+# first (a holder bound only to the LAN address is still a holder), then
+# loopback v4/v6. On Windows SO_REUSEADDR can succeed over a live
+# listener, so ask for exclusive use there; elsewhere SO_REUSEADDR keeps
+# a just-closed TIME_WAIT socket from reading as "busy" for a minute.
+for family, addr in ((socket.AF_INET, ("0.0.0.0", port)),
+                     (socket.AF_INET, ("127.0.0.1", port)),
                      (socket.AF_INET6, ("::1", port, 0, 0))):
     try:
         s = socket.socket(family, socket.SOCK_STREAM)
     except OSError:
         continue
     try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform.startswith("win") and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(addr)
     except OSError as e:
         s.close()
-        if e.errno == errno.EADDRINUSE:
+        if e.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", -1)):
             sys.exit(0)
         continue
     s.close()
@@ -266,52 +298,105 @@ docker_holder_for_port() {
     | grep -E "(:|\\s)${port}->" | head -n 1 || true
 }
 
+# A container is only "ours" — safe to stop as stale — when Docker's own
+# compose label says it was started from THIS checkout folder. The
+# container names are generic (pocketpro-backend), so another PocketPro
+# app could own a container with the same name; name alone never proves
+# ownership. If ownership cannot be proven, the holder is foreign: we
+# bump to the next port and leave it running.
+container_is_ours() {
+  local name="$1" workdir root_variants variant
+  [[ " ${SBA_CONTAINERS[*]} " == *" $name "* ]] || return 1
+  command -v docker >/dev/null 2>&1 || return 1
+  workdir=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$name" 2>/dev/null) || return 1
+  [[ -n "$workdir" && "$workdir" != "<no value>" ]] || return 1
+  # Git Bash spells D:\apps\PocketProSBA as /d/apps/PocketProSBA; compare
+  # every spelling of this folder, case-insensitively.
+  root_variants=("$ROOT")
+  if [[ "$ROOT" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+    root_variants+=("${BASH_REMATCH[1]}:/${BASH_REMATCH[2]}")
+    root_variants+=("${BASH_REMATCH[1]}:\\${BASH_REMATCH[2]//\//\\}")
+  fi
+  for variant in "${root_variants[@]}"; do
+    if [[ "$(printf '%s' "$workdir" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$variant" | tr '[:upper:]' '[:lower:]')" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Ports already chosen for one service in this run are reserved: another
+# service's +1 bump must never land on them.
+RESERVED_PORTS=()
+port_reserved() {
+  local p
+  for p in ${RESERVED_PORTS[@]+"${RESERVED_PORTS[@]}"}; do
+    [[ "$p" == "$1" ]] && return 0
+  done
+  return 1
+}
+
 # resolve_host_port VAR DEFAULT LABEL — sets $VAR to a free host port.
 resolve_host_port() {
   local var_name="$1" default_port="$2" label="$3"
   local port="$default_port" tries=0 stops=0 holder name
-  while (( tries <= 10 )); do
+  if ! valid_port "$default_port"; then
+    echo "[ERROR] The $label port \"$default_port\" is not a port number (1-65535)."
+    return 1
+  fi
+  while (( tries <= 20 )); do
+    if port_reserved "$port"; then
+      port=$((port + 1)); tries=$((tries + 1)); continue
+    fi
     holder=$(docker_holder_for_port "$port")
     if [[ -n "$holder" ]]; then
       name=$(awk '{print $2}' <<< "$holder")
-      if [[ " ${SBA_CONTAINERS[*]} " == *" $name "* ]]; then
+      if container_is_ours "$name"; then
         # If stopping twice still leaves the holder there (e.g. something
         # recreates it), bump instead of looping forever.
         if (( stops >= 2 )); then
-          echo "[WARN] $name still holds port $port after stopping — bumping +1..."
+          echo "[WARN] $name still holds port $port after stopping — using the next free port instead."
           port=$((port + 1)); tries=$((tries + 1)); continue
         fi
-        echo "[INFO] Stopping stale SBA container $name holding port $port..."
+        echo "[INFO] Stopping PocketProSBA's own stale container $name on port $port..."
         docker stop "$name" >/dev/null 2>&1 || true
         docker rm "$name" >/dev/null 2>&1 || true
         stops=$((stops + 1))
         sleep 1
         continue
       fi
-      echo "[INFO] Port $port ($label) is held by $name — bumping +1..."
+      echo "[INFO] Port $port is busy — container $name is using it, so PocketProSBA ($label) will use the next free port instead. Nothing else was stopped."
       port=$((port + 1)); tries=$((tries + 1)); continue
     fi
     if port_in_use "$port"; then
-      echo "[INFO] Port $port ($label) is already in use — bumping +1..."
+      echo "[INFO] Port $port is busy — another app is using it, so PocketProSBA ($label) will use the next free port instead. Nothing else was stopped."
       port=$((port + 1)); tries=$((tries + 1)); continue
     fi
     break
   done
-  if (( tries > 10 )); then
-    echo "[ERROR] No free port found for $label near $default_port"
+  if (( tries > 20 )); then
+    echo "[ERROR] No free port found for $label near $default_port. Free a port near $default_port, or pick another with --port, then run ./start.sh again."
     return 1
   fi
+  RESERVED_PORTS+=("$port")
   printf -v "$var_name" '%s' "$port"
   if [[ "$port" != "$default_port" ]]; then
-    echo "[INFO] $label will use host port $port (was $default_port)"
+    echo "[INFO] PocketProSBA $label will use port $port (port $default_port was busy)."
   fi
   return 0
 }
 
 resolve_host_ports() {
-  resolve_host_port FRONTEND_HOST_PORT 3000 frontend || return 1
-  resolve_host_port BACKEND_HOST_PORT 5000 backend || return 1
-  resolve_host_port CHROMA_HOST_PORT 8000 chromadb || return 1
+  # A port the user preset (env or --port) is the first port tried, never
+  # a promise: if it is busy we bump +1 like any other busy port, instead
+  # of handing a busy preset straight to Docker to fail on.
+  local frontend_base="${FRONTEND_HOST_PORT:-3000}"
+  local backend_base="${CLI_PORT:-${BACKEND_HOST_PORT:-5000}}"
+  local chroma_base="${CHROMA_HOST_PORT:-8000}"
+  RESERVED_PORTS=()
+  resolve_host_port FRONTEND_HOST_PORT "$frontend_base" frontend || return 1
+  resolve_host_port BACKEND_HOST_PORT "$backend_base" backend || return 1
+  resolve_host_port CHROMA_HOST_PORT "$chroma_base" chromadb || return 1
   export FRONTEND_HOST_PORT BACKEND_HOST_PORT CHROMA_HOST_PORT
   # FRONTEND_URL is a CORS origin in the backend: if the frontend host port
   # bumped, the default localhost:3000 origin would no longer match the page
@@ -322,10 +407,19 @@ resolve_host_ports() {
   fi
   # Health/smoke URLs and the final ready line must follow the bumped ports.
   HEALTH_URL="http://localhost:${BACKEND_HOST_PORT}/api/health"
+  IDENTITY_URL="http://localhost:${BACKEND_HOST_PORT}/health"
   CHAT_URL="http://localhost:${BACKEND_HOST_PORT}/api/chat"
   INIT_URL="http://localhost:${BACKEND_HOST_PORT}/api/startup_init"
   FRONT_URL="http://localhost:${FRONTEND_HOST_PORT}"
   echo "[INFO] Ports: frontend=${FRONTEND_HOST_PORT} backend=${BACKEND_HOST_PORT} chromadb=${CHROMA_HOST_PORT}"
+}
+
+# backend/.env.example ships with Windows (CRLF) line endings; sourcing a
+# CRLF file makes bash try to run a stray carriage return and the whole
+# start dies. Strip CRs while sourcing — the file on disk is untouched.
+source_env_file() {
+  # shellcheck disable=SC1090
+  source <(tr -d '\r' < "$1")
 }
 
 ensure_env() {
@@ -343,9 +437,15 @@ ensure_env() {
     cp "$BACKEND_ENV_EXAMPLE" backend/.env
   fi
   set -a
-  # shellcheck disable=SC1091
-  source .env
+  source_env_file .env
   set +a
+  # .env carries PORT=5000; it must not undo --port or a resolved
+  # next-free-port choice made before we got here.
+  if [[ -n "$RESOLVED_LOCAL_PORT" ]]; then
+    PORT="$RESOLVED_LOCAL_PORT"
+  elif [[ -n "$CLI_PORT" ]]; then
+    PORT="$CLI_PORT"
+  fi
   local key
   for key in "${REQUIRED_KEYS[@]}"; do
     local val="${!key:-}"
@@ -378,17 +478,32 @@ compose_cmd() {
   fi
 }
 
+# Identity check, always before any ready URL is printed and before any
+# startup/chat smoke POST: the server answering must name itself
+# PocketPro SBA. Another app answering 200 on this port is a plain
+# failure, never a pass — and it is left running, untouched.
 wait_health() {
-  local i
-  echo "[INFO] Waiting for health: $HEALTH_URL"
+  local i body code
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "[ERROR] curl is not on PATH, so PocketProSBA cannot check that the answering server is really PocketProSBA. Install curl, then run ./start.sh again."
+    return 1
+  fi
+  echo "[INFO] Waiting for PocketProSBA to answer: $IDENTITY_URL"
   for ((i = 1; i <= HEALTH_ATTEMPTS; i++)); do
-    if curl -sf "$HEALTH_URL" >/dev/null 2>&1; then
-      echo "[OK] Health passed ($i/${HEALTH_ATTEMPTS})"
+    body=$(curl -sS -m 5 -w $'\n%{http_code}' "$IDENTITY_URL" 2>/dev/null || true)
+    code="${body##*$'\n'}"
+    body="${body%$'\n'*}"
+    if [[ "$code" == "200" && "$body" == *"PocketPro SBA"* ]]; then
+      echo "[OK] PocketProSBA is answering ($i/${HEALTH_ATTEMPTS})"
       return 0
+    fi
+    if [[ "$code" == "200" ]]; then
+      echo "[ERROR] Something else is answering at $IDENTITY_URL — it did not name itself PocketProSBA, so this is not PocketProSBA. It was left running. Run ./start.sh again and PocketProSBA will pick the next free port."
+      return 1
     fi
     sleep "$HEALTH_DELAY"
   done
-  echo "[ERROR] Health check failed: $HEALTH_URL"
+  echo "[ERROR] PocketProSBA did not answer at $IDENTITY_URL. Check the logs above, then run ./start.sh again."
   return 1
 }
 
@@ -443,13 +558,19 @@ open_front() {
 }
 
 post_start() {
-  [[ "$SMOKE" == true ]] || { echo "[INFO] Smoke skipped (--no-smoke)"; return 0; }
+  # The identity check runs even with --no-smoke: no ready URL is ever
+  # printed for a server that has not named itself PocketProSBA.
   wait_health || return 1
-  startup_init
-  smoke_chat || return 1
+  if [[ "$SMOKE" == true ]]; then
+    startup_init
+    smoke_chat || return 1
+  else
+    echo "[INFO] Smoke skipped (--no-smoke); identity check still passed."
+  fi
   [[ "$RUN_TESTS" == true ]] && run_property_tests
   [[ "$OPEN_BROWSER" == true ]] && open_front
-  echo "[OK] ${APP_NAME} workflow ready  front=$FRONT_URL  health=$HEALTH_URL"
+  echo "[OK] ${APP_NAME} is ready — open $FRONT_URL"
+  echo "[INFO] Backend health: $HEALTH_URL"
 }
 
 if [[ "$WAIT_ONLY" == true ]]; then
@@ -457,19 +578,35 @@ if [[ "$WAIT_ONLY" == true ]]; then
   exit $?
 fi
 
+# Local mode resolves its port exactly like Docker mode: bind-tested,
+# busy means next free port with a plain message, foreign holder left
+# running. Done before ensure_env so .env cannot undo the choice.
+if [[ "$LOCAL" == true ]]; then
+  RESERVED_PORTS=()
+  resolve_host_port RESOLVED_LOCAL_PORT "$PORT" backend || exit 1
+  PORT="$RESOLVED_LOCAL_PORT"
+  HEALTH_URL="http://localhost:${PORT}/api/health"
+  IDENTITY_URL="http://localhost:${PORT}/health"
+  CHAT_URL="http://localhost:${PORT}/api/chat"
+  INIT_URL="http://localhost:${PORT}/api/startup_init"
+  FRONT_URL="http://localhost:${PORT}"
+fi
+
 ensure_env
 
 if [[ "$PRUNE" == true ]]; then
-  docker_prune || exit 1
+  docker_prune
 fi
 
 if [[ "$LOCAL" == true ]]; then
   echo "[INFO] Starting ${APP_NAME} locally..."
   if [[ -f backend/.env ]]; then
     set -a
-    # shellcheck disable=SC1091
-    source backend/.env
+    source_env_file backend/.env
     set +a
+    # backend/.env also carries PORT=5000; the resolved port still wins.
+    PORT="$RESOLVED_LOCAL_PORT"
+    export PORT
   fi
   if [[ "$MODE" == "prod" ]]; then
     CMD=(gunicorn --config backend/gunicorn.conf.py --bind "$HOST:$PORT" wsgi:application)
@@ -520,14 +657,32 @@ if [[ "$BUILD" == true ]]; then
 fi
 
 echo "[INFO] ${APP_NAME} compose=$COMPOSE_FILE mode=$MODE"
-resolve_host_ports || exit 1
-if [[ "$BUILD_DIAG_LOG" == true ]]; then
-  [[ -z "$LOG_FILE" ]] && LOG_FILE="logs/build-diag-$(date +%Y%m%d-%H%M%S).log"
-  mkdir -p "$(dirname "$LOG_FILE")"
-  echo "[INFO] Diagnostic log: $LOG_FILE"
-  $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
-else
+# Resolve immediately before up (after any build). If a holder grabbed a
+# chosen port in between and compose fails to bind, re-resolve once and
+# retry on the next free ports — the holder is never stopped.
+compose_up() {
+  if [[ "$BUILD_DIAG_LOG" == true ]]; then
+    [[ -z "$LOG_FILE" ]] && LOG_FILE="logs/build-diag-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p "$(dirname "$LOG_FILE")"
+    echo "[INFO] Diagnostic log: $LOG_FILE"
+    $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+    return "${PIPESTATUS[0]}"
+  fi
   $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}"
+}
+
+resolve_host_ports || exit 1
+if ! compose_up; then
+  echo "[WARN] Docker could not start PocketProSBA on those ports — checking again and retrying on the next free ports. Nothing else was stopped."
+  # Force the retry past the ports that just failed.
+  FRONTEND_HOST_PORT=$((FRONTEND_HOST_PORT + 1))
+  BACKEND_HOST_PORT=$((BACKEND_HOST_PORT + 1))
+  CHROMA_HOST_PORT=$((CHROMA_HOST_PORT + 1))
+  resolve_host_ports || exit 1
+  if ! compose_up; then
+    echo "[ERROR] PocketProSBA could not start. Read the Docker message above, then run ./start.sh again. No other app was stopped."
+    exit 1
+  fi
 fi
 
 post_start
