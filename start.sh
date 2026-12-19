@@ -156,8 +156,26 @@ IDENTITY_URL="${HEALTH_URL%/api/health}/health"
 
 mkdir -p logs uploads chromadb_data
 
+# Bounded runner: run_bounded SECONDS command... (124 = timed out).
+run_bounded() {
+  local limit="$1"; shift
+  if [ "$(type -t "$1" 2>/dev/null)" != "function" ]; then
+    if command -v timeout >/dev/null 2>&1; then timeout "$limit" "$@"; return $?; fi
+    if command -v gtimeout >/dev/null 2>&1; then gtimeout "$limit" "$@"; return $?; fi
+  fi
+  "$@" & local pid=$! waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      kill "$pid" 2>/dev/null; sleep 2; kill -9 "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null; return 124
+    fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait "$pid"; return $?
+}
+
 docker_daemon_ready() {
-  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+  command -v docker >/dev/null 2>&1 && run_bounded 15 docker info >/dev/null 2>&1
 }
 
 wait_for_docker() {
@@ -207,18 +225,18 @@ find_python() {
     return 0
   fi
   local cand
-  for cand in python3 python; do
+  if command -v py >/dev/null 2>&1 \
+      && run_bounded 5 py -3 -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >/dev/null 2>&1; then
+    PY_CMD=(py -3)
+    return 0
+  fi
+  for cand in python python3; do
     if command -v "$cand" >/dev/null 2>&1 \
-        && "$cand" -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >/dev/null 2>&1; then
+        && run_bounded 5 "$cand" -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >/dev/null 2>&1; then
       PY_CMD=("$cand")
       return 0
     fi
   done
-  if command -v py >/dev/null 2>&1 \
-      && py -3 -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >/dev/null 2>&1; then
-    PY_CMD=(py -3)
-    return 0
-  fi
   PY_CMD=()
   return 1
 }
@@ -231,7 +249,7 @@ port_in_use() {
   # wrong here — when a holder's accept queue is full, the connect times
   # out and looks "free" even though the port is taken.
   if find_python; then
-    "${PY_CMD[@]}" -c 'import errno, socket, sys
+    run_bounded 5 "${PY_CMD[@]}" -c 'import errno, socket, sys
 port = int(sys.argv[1])
 # Bind exactly as the server / Docker port publish will: all interfaces
 # first (a holder bound only to the LAN address is still a holder), then
@@ -263,12 +281,12 @@ sys.exit(1)' "$port" 2>/dev/null
 
   # 2. ss / netstat listener listings.
   if command -v ss >/dev/null 2>&1; then
-    ss -ltn 2>/dev/null | grep -qE ":${port}[[:space:]]"
+    run_bounded 5 ss -ltn 2>/dev/null | grep -qE ":${port}[[:space:]]"
     return $?
   fi
 
   if command -v netstat >/dev/null 2>&1; then
-    netstat -ltn 2>/dev/null | grep -qE ":${port}[[:space:]]"
+    run_bounded 5 netstat -ltn 2>/dev/null | grep -qE ":${port}[[:space:]]"
     return $?
   fi
 
@@ -276,8 +294,8 @@ sys.exit(1)' "$port" 2>/dev/null
   case "$(uname -s 2>/dev/null || echo unknown)" in
     MINGW*|MSYS*|CYGWIN*)
       if command -v powershell.exe >/dev/null 2>&1; then
-        powershell.exe -NoProfile -Command \
-          "if (Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1) { exit 0 } else { exit 1 }" \
+        run_bounded 10 powershell.exe -NoProfile -NonInteractive -Command \
+          "try { foreach (\$a in @('0.0.0.0','127.0.0.1')) { \$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Parse(\$a),${port}); \$l.Start(); \$l.Stop() }; exit 1 } catch { exit 0 }" \
           >/dev/null 2>&1
         return $?
       fi
@@ -294,7 +312,7 @@ docker_holder_for_port() {
   # still holds its port mapping in Docker's allocator, so it is invisible
   # to `docker ps` (running only) yet compose would still fail to bind.
   # An exited container shows an empty Ports column, so it never matches.
-  docker ps -a --format '{{.ID}} {{.Names}} {{.Ports}}' 2>/dev/null \
+  run_bounded 10 docker ps -a --format '{{.ID}} {{.Names}} {{.Ports}}' 2>/dev/null \
     | grep -E "(:|\\s)${port}->" | head -n 1 || true
 }
 
@@ -308,7 +326,7 @@ container_is_ours() {
   local name="$1" workdir root_variants variant
   [[ " ${SBA_CONTAINERS[*]} " == *" $name "* ]] || return 1
   command -v docker >/dev/null 2>&1 || return 1
-  workdir=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$name" 2>/dev/null) || return 1
+  workdir=$(run_bounded 10 docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$name" 2>/dev/null) || return 1
   [[ -n "$workdir" && "$workdir" != "<no value>" ]] || return 1
   # Git Bash spells D:\apps\PocketProSBA as /d/apps/PocketProSBA; compare
   # every spelling of this folder, case-insensitively.
@@ -359,8 +377,8 @@ resolve_host_port() {
           port=$((port + 1)); tries=$((tries + 1)); continue
         fi
         echo "[INFO] Stopping PocketProSBA's own stale container $name on port $port..."
-        docker stop "$name" >/dev/null 2>&1 || true
-        docker rm "$name" >/dev/null 2>&1 || true
+        run_bounded 30 docker stop "$name" >/dev/null 2>&1 || true
+        run_bounded 30 docker rm "$name" >/dev/null 2>&1 || true
         stops=$((stops + 1))
         sleep 1
         continue
@@ -471,7 +489,7 @@ ensure_env() {
 compose_cmd() {
   if command -v docker-compose >/dev/null 2>&1; then
     echo "docker-compose"
-  elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  elif command -v docker >/dev/null 2>&1 && run_bounded 15 docker compose version >/dev/null 2>&1; then
     echo "docker compose"
   else
     echo ""
@@ -490,7 +508,7 @@ wait_health() {
   fi
   echo "[INFO] Waiting for PocketProSBA to answer: $IDENTITY_URL"
   for ((i = 1; i <= HEALTH_ATTEMPTS; i++)); do
-    body=$(curl -sS -m 5 -w $'\n%{http_code}' "$IDENTITY_URL" 2>/dev/null || true)
+    body=$(curl -sS --connect-timeout 2 -m 5 -w $'\n%{http_code}' "$IDENTITY_URL" 2>/dev/null || true)
     code="${body##*$'\n'}"
     body="${body%$'\n'*}"
     if [[ "$code" == "200" && "$body" == *"PocketPro SBA"* ]]; then
@@ -510,7 +528,7 @@ wait_health() {
 startup_init() {
   echo "[INFO] NYL-style workflow init: POST $INIT_URL"
   local code
-  code=$(curl -sS -o /tmp/sba_init_body -w "%{http_code}" -X POST \
+  code=$(curl -sS --connect-timeout 2 -m 30 -o /tmp/sba_init_body -w "%{http_code}" -X POST \
     -H "Content-Type: application/json" \
     -d '{"force":true}' "$INIT_URL" || true)
   if [[ "$code" =~ ^2 ]]; then
@@ -524,7 +542,7 @@ startup_init() {
 smoke_chat() {
   echo "[INFO] Chat smoke: POST $CHAT_URL"
   local body
-  body=$(curl -sS -X POST -H "Content-Type: application/json" \
+  body=$(curl -sS --connect-timeout 2 -m 30 -X POST -H "Content-Type: application/json" \
     -d '{"message":"hello"}' "$CHAT_URL" || true)
   if [[ -z "$body" ]]; then
     echo "[ERROR] Chat smoke returned empty"
@@ -540,7 +558,7 @@ run_property_tests() {
   elif [[ -d backend/tests ]] && command -v pytest >/dev/null 2>&1; then
     pytest backend/tests -q
   elif [[ -f health_check.py ]]; then
-    python health_check.py
+    run_bounded 120 python health_check.py
   else
     echo "[WARN] No property test runner found; health+chat smoke already ran."
   fi
@@ -650,9 +668,9 @@ if [[ "$BUILD" == true ]]; then
     [[ -z "$LOG_FILE" ]] && LOG_FILE="logs/build-diag-$(date +%Y%m%d-%H%M%S).log"
     mkdir -p "$(dirname "$LOG_FILE")"
     echo "[INFO] Diagnostic log: $LOG_FILE"
-    $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" build 2>&1 | tee -a "$LOG_FILE"
+    run_bounded 1800 $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" build > >(tee -a "$LOG_FILE") 2>&1
   else
-    $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" build
+    run_bounded 1800 $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" build || { echo "[ERROR] Docker build failed or took too long. Is Docker Desktop running?"; exit 1; }
   fi
 fi
 
@@ -660,30 +678,60 @@ echo "[INFO] ${APP_NAME} compose=$COMPOSE_FILE mode=$MODE"
 # Resolve immediately before up (after any build). If a holder grabbed a
 # chosen port in between and compose fails to bind, re-resolve once and
 # retry on the next free ports — the holder is never stopped.
+UP_LOG=""
 compose_up() {
+  UP_LOG="$(mktemp)"
+  local rc=0
+  run_bounded 900 $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}" >"$UP_LOG" 2>&1 || rc=$?
+  cat "$UP_LOG"
   if [[ "$BUILD_DIAG_LOG" == true ]]; then
     [[ -z "$LOG_FILE" ]] && LOG_FILE="logs/build-diag-$(date +%Y%m%d-%H%M%S).log"
     mkdir -p "$(dirname "$LOG_FILE")"
-    echo "[INFO] Diagnostic log: $LOG_FILE"
-    $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
-    return "${PIPESTATUS[0]}"
+    cat "$UP_LOG" >> "$LOG_FILE"
   fi
-  $DOCKER_COMPOSE_CMD -f "$COMPOSE_FILE" "${UP_ARGS[@]}" "${DOCKER_ARGS[@]}"
+  return "$rc"
 }
 
-resolve_host_ports || exit 1
-if ! compose_up; then
-  echo "[WARN] Docker could not start PocketProSBA on those ports — checking again and retrying on the next free ports. Nothing else was stopped."
-  # Force the retry past the ports that just failed.
-  FRONTEND_HOST_PORT=$((FRONTEND_HOST_PORT + 1))
-  BACKEND_HOST_PORT=$((BACKEND_HOST_PORT + 1))
-  CHROMA_HOST_PORT=$((CHROMA_HOST_PORT + 1))
+# +1 retry, bounded 10, only when Docker says a port is taken: bump the
+# named port(s), re-resolve, retry. Never stop the other app.
+attempt=0
+while :; do
   resolve_host_ports || exit 1
-  if ! compose_up; then
-    echo "[ERROR] PocketProSBA could not start. Read the Docker message above, then run ./start.sh again. No other app was stopped."
+  rc=0; compose_up || rc=$?
+  if [[ "$rc" -eq 0 ]]; then rm -f "$UP_LOG"; break; fi
+  if [[ "$rc" -eq 124 ]]; then
+    rm -f "$UP_LOG"
+    echo "[ERROR] Docker took too long to start and this stopped waiting. Check Docker Desktop is running, then run ./start.sh again. No other app was stopped."
     exit 1
   fi
-fi
+  if grep -qiE "port is already allocated|address already in use|bind.*failed|ports are not available" "$UP_LOG" \
+      && (( attempt < 10 )); then
+    attempt=$((attempt + 1)); bumped=""
+    if grep -q ":${FRONTEND_HOST_PORT}" "$UP_LOG"; then
+      echo "[INFO] Port ${FRONTEND_HOST_PORT} is busy — using $((FRONTEND_HOST_PORT + 1)) for frontend instead. Nothing else was stopped."
+      FRONTEND_HOST_PORT=$((FRONTEND_HOST_PORT + 1)); bumped=1
+    fi
+    if grep -q ":${BACKEND_HOST_PORT}" "$UP_LOG"; then
+      echo "[INFO] Port ${BACKEND_HOST_PORT} is busy — using $((BACKEND_HOST_PORT + 1)) for backend instead. Nothing else was stopped."
+      BACKEND_HOST_PORT=$((BACKEND_HOST_PORT + 1)); bumped=1
+    fi
+    if grep -q ":${CHROMA_HOST_PORT}" "$UP_LOG"; then
+      echo "[INFO] Port ${CHROMA_HOST_PORT} is busy — using $((CHROMA_HOST_PORT + 1)) for chromadb instead. Nothing else was stopped."
+      CHROMA_HOST_PORT=$((CHROMA_HOST_PORT + 1)); bumped=1
+    fi
+    if [[ -z "$bumped" ]]; then
+      echo "[INFO] A port is busy — adding one and retrying. Nothing else was stopped."
+      FRONTEND_HOST_PORT=$((FRONTEND_HOST_PORT + 1))
+      BACKEND_HOST_PORT=$((BACKEND_HOST_PORT + 1))
+      CHROMA_HOST_PORT=$((CHROMA_HOST_PORT + 1))
+    fi
+    rm -f "$UP_LOG"
+    continue
+  fi
+  rm -f "$UP_LOG"
+  echo "[ERROR] PocketProSBA could not start. Read the Docker message above, then run ./start.sh again. No other app was stopped."
+  exit 1
+done
 
 post_start
 echo "[INFO] Inspect: $DOCKER_COMPOSE_CMD -f $COMPOSE_FILE ps"
