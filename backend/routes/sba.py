@@ -2035,3 +2035,100 @@ def get_content_item_detail(content_type, item_id):
             'items': [],
             'url': 'https://www.sba.gov',
         }, 1, route=f'/api/sba/content/{content_type}/{item_id}', title=str(item_id))), 200
+
+
+@sba_bp.route('/money-workflows', methods=['GET'])
+def money_workflows():
+    from backend.services.money_workflows import catalog
+    return jsonify(catalog()), 200
+
+
+@sba_bp.route('/money-workflows/acquisition-check', methods=['POST'])
+def acquisition_check_route():
+    from backend.services.money_workflows import acquisition_check
+    d = request.get_json(silent=True) or {}
+    try:
+        out = acquisition_check(
+            float(d.get('price') or 0), d.get('annual_profit'),
+            float(d.get('rate_pct', 10)), int(d.get('years', 10)),
+            float(d.get('equity_pct', 10)), float(d.get('seller_standby', 0)),
+            bool(d.get('veteran')), float(d.get('gm_salary', 0)))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'numeric inputs required'}), 400
+    return jsonify(out), 200 if out.get('ok') else 400
+
+
+@sba_bp.route('/money-workflows/businesses', methods=['GET'])
+def money_businesses():
+    from backend.services.money_workflows import business_catalog
+    return jsonify(business_catalog()), 200
+
+
+@sba_bp.route('/money-workflows/business-search', methods=['POST'])
+def money_business_search():
+    from backend.services.money_workflows import business_search
+    d = request.get_json(silent=True) or {}
+    try:
+        out = business_search(d.get('business') or d.get('type') or '',
+                              d.get('location') or '', d.get('price'),
+                              d.get('annual_profit'), d.get('cash_down_target'),
+                              d.get('seller_standby') or 0, bool(d.get('veteran')))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'numeric inputs required'}), 400
+    return jsonify(out), 200 if out.get('ok') else 400
+
+
+@sba_bp.route('/money', methods=['GET'])
+def money_page():
+    from backend.services.money_workflows import catalog
+    cards = ''.join(
+        f"<section class=card><h2>{w['product']}</h2><p class=money>{w['money']}</p>"
+        f"<ol>{''.join(f'<li>{s}</li>' for s in w['steps'])}</ol>"
+        f"<p class=gates>⚠ {' · '.join(w['gates'])}</p>"
+        f"<a href='{w['url']}' target=_blank rel=noopener>Official SBA page ↗</a></section>"
+        for w in catalog()['workflows'])
+    html = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1'>
+<title>PocketProSBA — Money Workflows</title><style>
+body{{font-family:system-ui;margin:0;background:#0b1220;color:#f5f7fa}}
+header,main{{max-width:1100px;margin:auto;padding:20px}}
+h1{{font-size:2rem}} .sub{{color:#c7d2e0;font-size:1.1rem}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}}
+.card{{background:#16233a;border:1px solid #2b3f61;border-radius:16px;padding:18px}}
+.card h2{{margin-top:0;font-size:1.25rem}} .money{{color:#ffd166;font-weight:700}}
+.gates{{color:#ffb4a2}} a{{color:#7dd3fc}} li{{margin:6px 0}}
+.calc{{background:#102a1f;border:2px solid #2fbf71;border-radius:16px;padding:18px;margin:20px 0}}
+label{{display:block;margin:10px 0}} input{{font-size:1.1rem;padding:10px;width:90%;border-radius:8px}}
+button{{font-size:1.1rem;padding:12px 22px;border-radius:10px;background:#2fbf71;border:0;font-weight:800;cursor:pointer}}
+#out,#bizout{{white-space:pre-wrap;font-size:1.05rem;margin-top:14px}}
+</style></head><body><header><h1>💰 SBA Money Workflows</h1>
+<p class=sub>Pick a product. Follow the steps. Prepare/check only — nothing submitted, nothing paid.</p></header>
+<main><section class=calc><h2>🔎 Find a business to buy</h2>
+<p>Type any business — laundromat, car wash, HVAC… We build your search, verify checklist, and prep steps.</p>
+<label>Business type <input id=biz placeholder='laundromat'></label>
+<label>Location <input id=loc placeholder='Hollis, Queens'></label>
+<label>Cash-down target $ <input id=down type=number inputmode=numeric placeholder=20000></label>
+<button onclick=bizSearch()>Search · Verify · Prep me</button><div id=bizout></div></section>
+<section class=calc><h2>🏪 Buy a business — 7(a) check</h2>
+<label>Business price $ <input id=price type=number inputmode=numeric placeholder=1200000></label>
+<label>Annual profit $ <input id=profit type=number inputmode=numeric placeholder=400000></label>
+<label>Seller standby note $ <input id=standby type=number inputmode=numeric value=0></label>
+<label><input id=vet type=checkbox style=width:auto> Veteran buyer (full standby allowed thru FY27)</label>
+<button onclick=check()>Check the deal</button><div id=out></div></section>
+<div class=grid>{cards}</div></main><script>
+async function check(){{const b={{price:+price.value,annual_profit:+profit.value,
+seller_standby:+standby.value,veteran:vet.checked}};
+const r=await fetch('/api/sba/money-workflows/acquisition-check',{{method:'POST',
+headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b)}});const d=await r.json();
+out.textContent=d.ok?`Price = ${{d.price_multiple}}x profit\\nEquity needed: $${{d.equity_required.toLocaleString()}}\\nSeller standby allowed: $${{d.seller_standby_allowed.toLocaleString()}}\\nCash you need: $${{d.cash_needed.toLocaleString()}}\\nLoan: $${{d.loan.toLocaleString()}} · est. $${{d.monthly_payment_est.toLocaleString()}}/mo\\nDebt coverage: ${{d.dscr}}x (need 1.1+)\\nCash after debt: $${{d.cash_after_debt_monthly.toLocaleString()}}/mo\\n${{d.note}}`:'Enter price + annual profit — never guessed.'}}
+async function bizSearch(){{const b={{business:biz.value,location:loc.value,
+cash_down_target:+down.value||null,price:+price.value||null,annual_profit:+profit.value||null}};
+const r=await fetch('/api/sba/money-workflows/business-search',{{method:'POST',
+headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b)}});const d=await r.json();
+bizout.textContent=d.ok?(d.business.name+' — '+d.business.why+'\\n\\nSEARCH:\\n'+
+d.searches.map(x=>'• '+x.source+': '+x.query).join('\\n')+'\\n\\nVERIFY BEFORE OFFER:\\n'+
+d.verify.map(x=>'☐ '+x).join('\\n')+'\\n\\nPREP:\\n'+d.prep.map(x=>'• '+x).join('\\n')+
+(d.acquisition_check?('\\n\\nCash needed: $'+d.acquisition_check.cash_needed.toLocaleString()+' · DSCR '+d.acquisition_check.dscr+'x'):'')+
+'\\n\\n'+d.note):'Type a business first, e.g. laundromat.'}}
+</script></body></html>"""
+    return html, 200, {'Content-Type': 'text/html; charset=utf-8'}
