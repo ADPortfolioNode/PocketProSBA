@@ -13,6 +13,20 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
+# Verbose start (standard 7): numbered [step N] before every phase; silent
+# terminal = script did not run. Network WiFi link primary, 127.0.0.1 second,
+# never the loopback hostname (Windows can resolve it to ::1, another app).
+START_SECONDS=$SECONDS
+step() { echo; echo "[step $1] $2"; }
+echo "================================================="
+echo "PocketProSBA start — verbose, every step printed"
+echo "================================================="
+echo "  Folder:  $ROOT"
+echo "  Command: ./start.sh $*"
+echo "  Shell:   ${SHELL:-bash} (Git Bash on Windows)"
+echo "  If you see NO output at all, this script did not run:"
+echo "  PowerShell cannot run ./start.sh — use Git Bash."
+
 APP_NAME="${POCKETPRO_APP:-PocketProSBA}"
 REQUIRED_KEYS=("GEMINI_API_KEY")
 ENV_TEMPLATE="${ENV_TEMPLATE:-.env.template}"
@@ -21,14 +35,14 @@ BACKEND_ENV_EXAMPLE="${BACKEND_ENV_EXAMPLE:-backend/.env.example}"
 COMPOSE_PROD="${COMPOSE_PROD:-docker-compose.yml}"
 [[ -f docker-compose.prod.yml ]] && COMPOSE_PROD="docker-compose.prod.yml"
 COMPOSE_DEV="${COMPOSE_DEV:-docker-compose.dev.yml}"
-HEALTH_URL_DEV="${HEALTH_URL_DEV:-http://localhost:5000/api/health}"
-HEALTH_URL_PROD="${HEALTH_URL_PROD:-http://localhost:5000/api/health}"
-CHAT_URL_DEV="${CHAT_URL_DEV:-http://localhost:5000/api/chat}"
-CHAT_URL_PROD="${CHAT_URL_PROD:-http://localhost:5000/api/chat}"
-INIT_URL_DEV="${INIT_URL_DEV:-http://localhost:5000/api/startup_init}"
-INIT_URL_PROD="${INIT_URL_PROD:-http://localhost:5000/api/startup_init}"
-FRONT_URL_DEV="${FRONT_URL_DEV:-http://localhost:3000}"
-FRONT_URL_PROD="${FRONT_URL_PROD:-http://localhost:3000}"
+HEALTH_URL_DEV="${HEALTH_URL_DEV:-http://127.0.0.1:5000/api/health}"
+HEALTH_URL_PROD="${HEALTH_URL_PROD:-http://127.0.0.1:5000/api/health}"
+CHAT_URL_DEV="${CHAT_URL_DEV:-http://127.0.0.1:5000/api/chat}"
+CHAT_URL_PROD="${CHAT_URL_PROD:-http://127.0.0.1:5000/api/chat}"
+INIT_URL_DEV="${INIT_URL_DEV:-http://127.0.0.1:5000/api/startup_init}"
+INIT_URL_PROD="${INIT_URL_PROD:-http://127.0.0.1:5000/api/startup_init}"
+FRONT_URL_DEV="${FRONT_URL_DEV:-http://127.0.0.1:3000}"
+FRONT_URL_PROD="${FRONT_URL_PROD:-http://127.0.0.1:3000}"
 HEALTH_ATTEMPTS="${HEALTH_ATTEMPTS:-90}"
 HEALTH_DELAY="${HEALTH_DELAY:-2}"
 
@@ -120,6 +134,8 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+step 1 "Reading your options"
+echo "  Mode: $MODE  Docker: $DOCKER  Local: $LOCAL  Build: $BUILD  Bind: $HOST (0.0.0.0 = WiFi reachable)"
 if [[ -z "$PORT" ]]; then
   PORT=5000
 fi
@@ -405,6 +421,7 @@ resolve_host_port() {
 }
 
 resolve_host_ports() {
+  step 5 "Checking ports (bind-test 0.0.0.0 + 127.0.0.1 + ::1; busy = plain message + next port, holder untouched)"
   # A port the user preset (env or --port) is the first port tried, never
   # a promise: if it is busy we bump +1 like any other busy port, instead
   # of handing a busy preset straight to Docker to fail on.
@@ -417,18 +434,18 @@ resolve_host_ports() {
   resolve_host_port CHROMA_HOST_PORT "$chroma_base" chromadb || return 1
   export FRONTEND_HOST_PORT BACKEND_HOST_PORT CHROMA_HOST_PORT
   # FRONTEND_URL is a CORS origin in the backend: if the frontend host port
-  # bumped, the default localhost:3000 origin would no longer match the page
+  # bumped, the default 127.0.0.1:3000 origin would no longer match the page
   # the browser actually loaded. Follow the bump, but never override a
   # custom FRONTEND_URL the user set (e.g. a deployed URL).
-  if [[ -z "${FRONTEND_URL:-}" || "$FRONTEND_URL" == "http://localhost:3000" ]]; then
-    export FRONTEND_URL="http://localhost:${FRONTEND_HOST_PORT}"
+  if [[ -z "${FRONTEND_URL:-}" || "$FRONTEND_URL" == "http://127.0.0.1:3000" ]]; then
+    export FRONTEND_URL="http://127.0.0.1:${FRONTEND_HOST_PORT}"
   fi
   # Health/smoke URLs and the final ready line must follow the bumped ports.
-  HEALTH_URL="http://localhost:${BACKEND_HOST_PORT}/api/health"
-  IDENTITY_URL="http://localhost:${BACKEND_HOST_PORT}/health"
-  CHAT_URL="http://localhost:${BACKEND_HOST_PORT}/api/chat"
-  INIT_URL="http://localhost:${BACKEND_HOST_PORT}/api/startup_init"
-  FRONT_URL="http://localhost:${FRONTEND_HOST_PORT}"
+  HEALTH_URL="http://127.0.0.1:${BACKEND_HOST_PORT}/api/health"
+  IDENTITY_URL="http://127.0.0.1:${BACKEND_HOST_PORT}/health"
+  CHAT_URL="http://127.0.0.1:${BACKEND_HOST_PORT}/api/chat"
+  INIT_URL="http://127.0.0.1:${BACKEND_HOST_PORT}/api/startup_init"
+  FRONT_URL="http://127.0.0.1:${FRONTEND_HOST_PORT}"
   echo "[INFO] Ports: frontend=${FRONTEND_HOST_PORT} backend=${BACKEND_HOST_PORT} chromadb=${CHROMA_HOST_PORT}"
 }
 
@@ -441,6 +458,7 @@ source_env_file() {
 }
 
 ensure_env() {
+  step 2 "Preparing folders and config (values never printed)"
   if [[ ! -f .env ]]; then
     if [[ -f "$ENV_TEMPLATE" ]]; then
       echo "[INFO] Creating .env from $ENV_TEMPLATE"
@@ -474,7 +492,7 @@ ensure_env() {
   done
   if [[ -z "${REACT_APP_BACKEND_URL:-}" ]]; then
     if [[ "$LOCAL" == true ]]; then
-      export REACT_APP_BACKEND_URL="http://localhost:${PORT}"
+      export REACT_APP_BACKEND_URL="http://127.0.0.1:${PORT}"
     else
       export REACT_APP_BACKEND_URL="$FRONT_URL"
     fi
@@ -575,7 +593,52 @@ open_front() {
   fi
 }
 
+# LAN IP (ipconfig equivalent): LAN_IP override wins; prefer 192.168 > 10 >
+# 172.16-31; never loopback/link-local; empty = honest not-available.
+lan_ip() {
+  if [[ -n "${LAN_IP:-}" ]]; then echo "$LAN_IP"; return 0; fi
+  if find_python; then
+    run_bounded 5 "${PY_CMD[@]}" - <<'PYEOF'
+import socket
+cands=[]
+try:
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("8.8.8.8",80))
+    cands.append(s.getsockname()[0]); s.close()
+except OSError: pass
+try: cands += socket.gethostbyname_ex(socket.gethostname())[2]
+except OSError: pass
+def score(ip):
+    p=ip.split(".")
+    if len(p)!=4 or not all(x.isdigit() for x in p): return -1
+    a,b=int(p[0]),int(p[1])
+    return 3 if (a,b)==(192,168) else 2 if a==10 else 1 if a==172 and 16<=b<=31 else -1
+best=max(cands,key=score,default="")
+if score(best)>0: print(best)
+PYEOF
+  fi
+}
+# Network WiFi link FIRST (primary share link), local 127.0.0.1 second.
+# Identity-probe backend /health on the LAN address; honest status either way.
+print_links() {
+  local front_port="$1" back_port="$2" ip body
+  ip="$(lan_ip || true)"
+  if [[ -n "$ip" ]]; then
+    body=$(curl -sS --connect-timeout 2 -m 5 "http://${ip}:${back_port}/health" 2>/dev/null || true)
+    if [[ "$body" == *"PocketPro SBA"* ]]; then
+      echo "[OK] PocketProSBA network link (share via WiFi): http://${ip}:${front_port}  (verified answering as this app)"
+    else
+      echo "[OK] PocketProSBA network link (share via WiFi): http://${ip}:${front_port}  (not verified from here — if it does not open, allow Windows Firewall access for Docker/Python)"
+    fi
+  else
+    echo "[OK] PocketProSBA network link (share via WiFi): not available (no LAN address found; local link below still works on this computer)"
+  fi
+  echo "[OK] PocketProSBA local link: http://127.0.0.1:${front_port}  (this computer only, identity-probed)"
+  echo "[INFO] Backend health: http://127.0.0.1:${back_port}/api/health"
+  echo "[INFO] Total start time: $((SECONDS-START_SECONDS))s"
+}
+
 post_start() {
+  step 7 "Identity check — PocketProSBA must name itself (counted attempts)"
   # The identity check runs even with --no-smoke: no ready URL is ever
   # printed for a server that has not named itself PocketProSBA.
   wait_health || return 1
@@ -587,8 +650,9 @@ post_start() {
   fi
   [[ "$RUN_TESTS" == true ]] && run_property_tests
   [[ "$OPEN_BROWSER" == true ]] && open_front
-  echo "[OK] ${APP_NAME} is ready — open $FRONT_URL"
-  echo "[INFO] Backend health: $HEALTH_URL"
+  step 8 "Ready links — network WiFi first, local 127.0.0.1 second"
+  if [[ "$LOCAL" == true ]]; then print_links "$PORT" "$PORT";
+  else print_links "${FRONTEND_HOST_PORT:-3000}" "${BACKEND_HOST_PORT:-5000}"; fi
 }
 
 if [[ "$WAIT_ONLY" == true ]]; then
@@ -603,11 +667,11 @@ if [[ "$LOCAL" == true ]]; then
   RESERVED_PORTS=()
   resolve_host_port RESOLVED_LOCAL_PORT "$PORT" backend || exit 1
   PORT="$RESOLVED_LOCAL_PORT"
-  HEALTH_URL="http://localhost:${PORT}/api/health"
-  IDENTITY_URL="http://localhost:${PORT}/health"
-  CHAT_URL="http://localhost:${PORT}/api/chat"
-  INIT_URL="http://localhost:${PORT}/api/startup_init"
-  FRONT_URL="http://localhost:${PORT}"
+  HEALTH_URL="http://127.0.0.1:${PORT}/api/health"
+  IDENTITY_URL="http://127.0.0.1:${PORT}/health"
+  CHAT_URL="http://127.0.0.1:${PORT}/api/chat"
+  INIT_URL="http://127.0.0.1:${PORT}/api/startup_init"
+  FRONT_URL="http://127.0.0.1:${PORT}"
 fi
 
 ensure_env
@@ -617,6 +681,7 @@ if [[ "$PRUNE" == true ]]; then
 fi
 
 if [[ "$LOCAL" == true ]]; then
+  step 6 "Starting PocketProSBA locally on $HOST:$PORT (0.0.0.0 = WiFi reachable)"
   echo "[INFO] Starting ${APP_NAME} locally..."
   if [[ -f backend/.env ]]; then
     set -a
@@ -645,7 +710,8 @@ if [[ "$LOCAL" == true ]]; then
   exit $?
 fi
 
-wait_for_docker 30 2 || exit 1
+step 3 "Checking Docker runtime"
+wait_for_docker 30 2 || { echo "FAILED at step 3: Docker not ready. Start Docker Desktop, then run ./start.sh again."; exit 1; }
 
 if [[ "$MODE" == "prod" ]]; then
   COMPOSE_FILE="$COMPOSE_PROD"
@@ -663,6 +729,7 @@ UP_ARGS=(up -d)
 # break container startup. Building separately means resolve_host_ports below
 # runs immediately before `up`.
 if [[ "$BUILD" == true ]]; then
+  step 4 "Building images (slow is not stuck — output streams below)"
   echo "[INFO] Building images..."
   if [[ "$BUILD_DIAG_LOG" == true ]]; then
     [[ -z "$LOG_FILE" ]] && LOG_FILE="logs/build-diag-$(date +%Y%m%d-%H%M%S).log"
@@ -674,6 +741,7 @@ if [[ "$BUILD" == true ]]; then
   fi
 fi
 
+step 6 "Starting PocketProSBA (compose binds 0.0.0.0 for WiFi; chromadb loopback only)"
 echo "[INFO] ${APP_NAME} compose=$COMPOSE_FILE mode=$MODE"
 # Resolve immediately before up (after any build). If a holder grabbed a
 # chosen port in between and compose fails to bind, re-resolve once and
