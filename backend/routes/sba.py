@@ -2037,6 +2037,13 @@ def get_content_item_detail(content_type, item_id):
         }, 1, route=f'/api/sba/content/{content_type}/{item_id}', title=str(item_id))), 200
 
 
+@sba_bp.route('/next-touch', methods=['GET'])
+def next_touch_route():
+    """PocketPro standards 1-11 adoption surface (prepare/check only)."""
+    from backend.services.next_touch import describe_next_touch
+    return jsonify(describe_next_touch()), 200
+
+
 @sba_bp.route('/money-workflows', methods=['GET'])
 def money_workflows():
     from backend.services.money_workflows import catalog

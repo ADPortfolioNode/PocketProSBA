@@ -16,6 +16,7 @@ confirm before it calls /api/appointments or /api/todos.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections import OrderedDict
 from datetime import datetime
@@ -92,11 +93,67 @@ def describe_action(action: dict) -> str:
     return ", ".join(f"**{i['title']}**" for i in items)
 
 
+def _dialogue(message: str, session_id: str):
+    """Denise chat-inspection dialogue (standard 9): one identity, actual
+    state, park/recall, continue resumes (never searches the literal word),
+    empty search asks for a target, follow-up fragments keep the topic."""
+    from backend.services import next_touch as nt
+    m = message.strip(); low = re.sub(r"[^a-z0-9 ]", "", m.lower()).strip()
+    if low in ("hi", "hello", "hey", "hello how are you"):
+        return _reply(session_id, "Hello — I'm the PocketProSBA concierge, your one SBA guide here. "
+                      "Tell me a business type or SBA topic and I'll pull cited resources and one next step.")
+    if low in ("who are you", "what is your name", "your name"):
+        return _reply(session_id, "I'm the PocketProSBA concierge — the single face of PocketProSBA. "
+                      "Specialists report to me; you get one boiled-down answer.")
+    if low in ("what can you do", "help", "what do you do"):
+        return _reply(session_id, "I can find SBA money workflows (7(a), 504, microloan, Lender Match, "
+                      "contracting, SBIR, export, surety, SBIC, disaster), search/verify/prep a business "
+                      "to buy, and check a deal's cash/DSCR — prepare/check only, nothing submitted or paid. "
+                      "Next step: name a business type, e.g. laundromat.")
+    if low in ("where am i", "what was i doing", "im lost", "i am lost", "lost"):
+        w = nt.where_am_i(session_id)
+        last = f" Last: {w['last']}." if w["last"] else ""
+        return _reply(session_id, f"You're in PocketProSBA, {w['label']}.{last} "
+                      f"Parked thoughts: {w['parked_count']}. One next step: {w['next_step']}",
+                      focus=w)
+    park_m = re.match(r"(?i)park(?: a thought)?[: ]+(.+)", m)
+    if park_m:
+        parked = nt.park(session_id, park_m.group(1))
+        return _reply(session_id, f"Parked: “{park_m.group(1).strip()}”. "
+                      f"You have {len(parked)} parked thought(s) — say “recall” any time. "
+                      "Back to your one next step: name a business type or SBA topic.", parked=parked)
+    if low in ("recall", "parked", "my parked thoughts", "what did i park"):
+        parked = nt.recall(session_id)
+        body = ("Parked thoughts:\n" + "\n".join(f"- {x}" for x in parked)) if parked else \
+            "Nothing parked yet. Say “park: <thought>” and I'll hold it."
+        return _reply(session_id, body, parked=parked)
+    if low in ("continue", "next", "go on", "resume"):
+        w = nt.where_am_i(session_id)
+        return _reply(session_id, f"Continuing where we left off. One next step: {w['next_step']}",
+                      focus=w)
+    if low in ("search", "search for", "look up", "find"):
+        return _reply(session_id, "Search what, exactly? Give me a target — a business type "
+                      "(laundromat) or SBA topic (7(a) loan) — I never guess the target.")
+    if "nonsense" in low or (len(low.split()) == 1 and len(low) >= 6 and not re.search(r"[aeiou]", low)):
+        inf = nt.infer(m, [])
+        return _reply(session_id, inf["inference"] + " " + inf["follow_on"], inference=inf)
+    frag = re.match(r"(?i)and (?:in|near|around) (.+?)\??$", m)
+    if frag:
+        w = nt.where_am_i(session_id)
+        topic = w["last"] or "your SBA search"
+        return _reply(session_id, f"Keeping the topic ({topic}) and adding location: {frag.group(1)}. "
+                      "Next step: tell me the business type or SBA product and I'll verify local SBA resources there.")
+    return None
+
+
 def pre_route(message: str, payload: dict, session_id: str):
     """A full chat response for action/document requests, or None to let the concierge answer."""
     now = planner_nlp.parse_client_now(payload.get("client_now"))
     workflow = payload.get("workflow") or None
     document = payload.get("document") or None
+    routed_dialogue = _dialogue(message, session_id)
+    if routed_dialogue:
+        return routed_dialogue
 
     if planner_nlp.is_yes(message):
         offer = _take_offer(session_id)
@@ -162,4 +219,13 @@ def add_next_step(response: dict, message: str, workflow: str | None, session_id
     response["response"] = response["message"] = response["answer"] = text
     response["suggested_action"] = action
     _remember_offer(session_id, action)
+    try:  # standards 4+6: inference field once (not duplicated in text), focus state
+        from backend.services import next_touch as nt
+        if "inference" not in response:
+            response["inference"] = nt.infer(message, response.get("sources") or [])
+        nt.remember(session_id, message, question or "")
+        response.setdefault("focus", nt.where_am_i(session_id))
+        response.setdefault("concierge", nt.CONCIERGE_NAME)
+    except Exception:
+        pass
     return response
