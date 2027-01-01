@@ -156,3 +156,26 @@ def test_dev_image_pins_match_backend_requirements():
     assert "flask-limiter" in dev
     mismatched = {k: (v, req[k]) for k, v in dev.items() if k in req and req[k] != v}
     assert not mismatched, f"Dockerfile.dev pins differ from backend/requirements.txt: {mismatched}"
+
+
+def test_frontend_env_never_baked_into_docker_image():
+    """Live login unreachable: frontend/.env (REACT_APP_API_URL=localhost)
+    copied into the root-context build bakes a loopback API URL in, so the
+    WiFi link's login calls the phone itself. Root .dockerignore excludes
+    it and Dockerfile.frontend forces same-origin /api."""
+    ignore = _read(".dockerignore")
+    assert "frontend/.env" in ignore
+    dockerfile = _read("Dockerfile.frontend")
+    assert "ENV REACT_APP_API_URL= REACT_APP_BACKEND_URL=" in dockerfile
+    assert dockerfile.index("ENV REACT_APP_API_URL=") < dockerfile.index("npm run build")
+
+
+def test_api_client_ignores_loopback_env_off_loopback():
+    client = _read("frontend/src/api/apiClient.js")
+    assert "envIsLoopback" in client and "pageIsLoopback" in client
+
+
+def test_start_probes_frontend_login_page_before_ready_links():
+    start = _read("start.sh")
+    assert "wait_frontend" in start
+    assert "/api/health" in start.split("wait_frontend")[1].split("post_start")[0]

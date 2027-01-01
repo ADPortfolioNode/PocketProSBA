@@ -23,12 +23,18 @@ const getBackendHost = () => {
     return normalizeHost(backendHost);
   }
 
-  if (envHost) {
+  const { protocol, hostname, port } = window.location;
+  const pageIsLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  const envIsLoopback = !!envHost && /:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(envHost);
+  // A loopback API URL baked in at build time (frontend/.env) can never be
+  // reached from a phone/other WiFi device opening the network link: it
+  // points at that device itself, so login dies with a network error.
+  // Ignore it off-loopback and use same-origin /api (nginx proxies it).
+  if (envHost && !(envIsLoopback && !pageIsLoopback)) {
     return normalizeHost(envHost);
   }
 
   // When UI is served from nginx :3000, use same-origin so /api is proxied (most reliable)
-  const { protocol, hostname, port } = window.location;
   if (port === '3000' || hostname === 'localhost' || hostname === '127.0.0.1') {
     // Same origin when using frontend proxy; falls back work if absolute needed
     return `${protocol}//${hostname === 'localhost' ? '127.0.0.1' : hostname}${port ? `:${port}` : ''}`;

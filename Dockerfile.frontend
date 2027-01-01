@@ -10,6 +10,12 @@ RUN npm ci
 # Copy the rest of the frontend source code
 COPY frontend/ ./
 
+# Same-origin API in the Docker image: nginx proxies /api to the backend.
+# Empty values here override any frontend/.env copied into the build context
+# (e.g. REACT_APP_API_URL=http://localhost:5000), which would otherwise be
+# baked in and make login unreachable from the WiFi network link.
+ENV REACT_APP_API_URL= REACT_APP_BACKEND_URL=
+
 # Build the application for production
 RUN npm run build
 
