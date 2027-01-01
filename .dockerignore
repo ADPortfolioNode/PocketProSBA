@@ -12,4 +12,33 @@ frontend/.env.test
 frontend/.env.test.local
 frontend/node_modules
 frontend/build
+# Ignore Python cache and virtualenv
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+venv/
+# Ignore environment files
+.env
+.env.*
+# Ignore node modules and frontend build cache
+node_modules/
+# Ignore git and editor files
 .git
+.git/
+.gitignore
+*.swp
+*.swo
+*.bak
+*.tmp
+# Ignore logs and uploads (unless you want to persist uploads in Docker)
+logs/
+uploads/
+# Ignore test and local config files
+tests/
+*.md
+Dockerfile*
+docker-compose*
+*.log
+.DS_Store
