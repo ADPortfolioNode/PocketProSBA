@@ -179,3 +179,23 @@ def test_start_probes_frontend_login_page_before_ready_links():
     start = _read("start.sh")
     assert "wait_frontend" in start
     assert "/api/health" in start.split("wait_frontend")[1].split("post_start")[0]
+
+
+def test_api_client_private_lan_page_always_same_origin():
+    """Live WiFi register: page on 192.168.x.x showed "couldn't reach
+    PocketPro" while localhost signed in. A private-LAN page is served by
+    the frontend container (nginx proxies /api), so apiClient must ignore
+    any baked env API URL / stale backend_host there and use same-origin."""
+    client = _read("frontend/src/api/apiClient.js")
+    assert "pageIsPrivateLan" in client
+    assert client.index("pageIsPrivateLan") < client.index("params.get('backend_host')")
+
+
+def test_prod_nginx_never_caches_spa_shell():
+    """A cached index.html on the WiFi origin keeps serving the old bundle
+    after a rebuild. Prod nginx must no-store the shell like dev does,
+    and answer on any Host (LAN IP), not only localhost."""
+    conf = _read("frontend/nginx.prod.conf")
+    assert "server_name _;" in conf
+    assert 'location = /index.html' in conf
+    assert "no-store" in conf
