@@ -623,8 +623,10 @@ print_links() {
   local front_port="$1" back_port="$2" ip body
   ip="$(lan_ip || true)"
   if [[ -n "$ip" ]]; then
-    body=$(curl -sS --connect-timeout 2 -m 5 "http://${ip}:${back_port}/health" 2>/dev/null || true)
-    if [[ "$body" == *"PocketPro SBA"* ]]; then
+    # Probe the frontend link itself (page + /api proxy), not just backend:
+    # a verified backend with a dead frontend is a link Deo cannot log in on.
+    body=$(curl -sS --connect-timeout 2 -m 5 "http://${ip}:${front_port}/api/health" 2>/dev/null || true)
+    if [[ -n "$body" ]]; then
       echo "[OK] PocketProSBA network link (share via WiFi): http://${ip}:${front_port}  (verified answering as this app)"
     else
       echo "[OK] PocketProSBA network link (share via WiFi): http://${ip}:${front_port}  (not verified from here — if it does not open, allow Windows Firewall access for Docker/Python)"
@@ -637,11 +639,32 @@ print_links() {
   echo "[INFO] Total start time: $((SECONDS-START_SECONDS))s"
 }
 
+# Frontend reachability: the backend naming itself is not proof the login
+# page can be reached. Probe the page Deo actually opens and its same-origin
+# /api proxy (the exact path login uses) before printing ready links.
+wait_frontend() {
+  local front_port="$1" i code body
+  echo "[INFO] Waiting for PocketProSBA login page: http://127.0.0.1:${front_port}/ (and /api/health through it)"
+  for ((i = 1; i <= HEALTH_ATTEMPTS; i++)); do
+    code=$(curl -sS --connect-timeout 2 -m 5 -o /dev/null -w "%{http_code}" "http://127.0.0.1:${front_port}/" 2>/dev/null || true)
+    body=$(curl -sS --connect-timeout 2 -m 5 "http://127.0.0.1:${front_port}/api/health" 2>/dev/null || true)
+    if [[ "$code" == "200" && -n "$body" ]]; then
+      echo "[OK] PocketProSBA login page reachable, /api proxy answering ($i/${HEALTH_ATTEMPTS})"
+      return 0
+    fi
+    sleep "$HEALTH_DELAY"
+  done
+  echo "[ERROR] PocketProSBA backend is up but the login page at http://127.0.0.1:${front_port}/ cannot be reached (page HTTP ${code:-000}). The frontend container did not come up or its /api proxy is broken — check: docker compose ps, then docker compose logs frontend. No other app was stopped."
+  return 1
+}
+
 post_start() {
   step 7 "Identity check — PocketProSBA must name itself (counted attempts)"
   # The identity check runs even with --no-smoke: no ready URL is ever
   # printed for a server that has not named itself PocketProSBA.
   wait_health || return 1
+  if [[ "$LOCAL" == true ]]; then wait_frontend "$PORT" || return 1;
+  else wait_frontend "${FRONTEND_HOST_PORT:-3000}" || return 1; fi
   if [[ "$SMOKE" == true ]]; then
     startup_init
     smoke_chat || return 1
