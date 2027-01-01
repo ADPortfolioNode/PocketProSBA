@@ -17,13 +17,24 @@ const getBackendHost = () => {
     return normalizeHost(envHost) || 'http://127.0.0.1:5000';
   }
 
+  const { protocol, hostname, port } = window.location;
+  // WiFi link (private LAN address): the page was served by the frontend
+  // container, whose nginx proxies /api to the backend. Always use
+  // same-origin here — any baked env API URL or stale backend_host link
+  // (loopback, an old LAN address, a Docker service name) points somewhere
+  // this device cannot reach, and register/login dies with a network
+  // error while localhost on the host PC works.
+  const pageIsPrivateLan = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(hostname);
+  if (pageIsPrivateLan) {
+    return `${protocol}//${hostname}${port ? `:${port}` : ''}`;
+  }
+
   const params = new URLSearchParams(window.location.search);
   const backendHost = params.get('backend_host') || params.get('backendUrl') || params.get('api_host');
   if (backendHost) {
     return normalizeHost(backendHost);
   }
 
-  const { protocol, hostname, port } = window.location;
   const pageIsLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
   const envIsLoopback = !!envHost && /:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(envHost);
   // A loopback API URL baked in at build time (frontend/.env) can never be
